@@ -15,3 +15,6 @@ app/release
 .externalNativeBuild
 .cxx
 local.properties
+
+# Release signing credentials
+keystore.properties
