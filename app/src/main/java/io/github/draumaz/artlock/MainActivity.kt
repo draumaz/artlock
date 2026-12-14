@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MusicNote
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -527,6 +529,7 @@ private fun ArtworkDetails(content: WallpaperContent) {
 @Composable
 fun VersionFooter() {
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val version = remember {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
     }
@@ -550,6 +553,12 @@ fun VersionFooter() {
             listOf(ORIGINAL_AUTHOR to "https://github.com/$ORIGINAL_AUTHOR", FORK_AUTHOR to "https://github.com/$FORK_AUTHOR"),
             linkStyle
         )
+        Spacer(Modifier.height(12.dp))
+        FilledTonalButton(onClick = { uriHandler.openUri("https://ko-fi.com/draumaz") }) {
+            Icon(Icons.Default.Favorite, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+            Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+            Text("Support on Ko-fi")
+        }
     }
 }
 
