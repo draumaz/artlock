@@ -64,16 +64,23 @@ class WallpaperImageRenderer {
         }
     }
 
+    fun clear(holder: SurfaceHolder) = drawFrame(holder) {}
+
     fun release() {
         scaledCache.forEachIndexed { i, entry ->
-            entry?.scaled?.recycle()
+            entry?.scaled?.takeUnless { it === entry.source }?.recycle()
             scaledCache[i] = null
         }
         blurNodes.fill(null)
     }
 
     private inline fun drawFrame(holder: SurfaceHolder, draw: (Canvas) -> Unit) {
-        val canvas = holder.lockHardwareCanvas() ?: return
+        if (!holder.surface.isValid) return
+        val canvas = try {
+            holder.lockHardwareCanvas()
+        } catch (_: IllegalStateException) {
+            return
+        } ?: return
         try {
             canvas.drawColor(Color.BLACK)
             draw(canvas)
@@ -120,7 +127,7 @@ class WallpaperImageRenderer {
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
                 (bitmap.height * scale).toInt().coerceAtLeast(1)
             ).also { newScaled ->
-                cached?.scaled?.takeIf { it !== newScaled }?.recycle()
+                cached?.scaled?.takeIf { it !== newScaled && it !== cached.source }?.recycle()
                 scaledCache[slot] = ScaledBlur(bitmap, blurPercentage, newScaled)
             }
         }

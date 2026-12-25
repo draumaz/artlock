@@ -1,19 +1,16 @@
 package io.github.draumaz.artlock.notification
 
 import android.app.Notification
-import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
-import android.media.session.MediaSession
 import android.media.session.PlaybackState
-import android.os.Build
 import android.os.Bundle
 import io.github.draumaz.artlock.data.model.TrackInfo
 
-class NotificationMediaParser(private val context: Context) {
+class NotificationMediaParser {
 
-    fun parse(notification: Notification, packageName: String): TrackInfo? {
+    fun parse(notification: Notification, packageName: String, mediaController: MediaController): TrackInfo? {
         val extras = notification.extras ?: return null
 
         var title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
@@ -22,39 +19,28 @@ class NotificationMediaParser(private val context: Context) {
 
         var bitmap = extractBitmapFromExtras(extras)
 
-        var isPlaying = false
-
+        val isPlaying: Boolean
         try {
-            val token = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                extras.getParcelable(Notification.EXTRA_MEDIA_SESSION) as? MediaSession.Token
-            }
+            val metadata = mediaController.metadata
+            val playbackState = mediaController.playbackState
 
-            if (token != null) {
-                val mediaController = MediaController(context, token)
-                val metadata = mediaController.metadata
-                val playbackState = mediaController.playbackState
+            if (playbackState != null) {
+                isPlaying = (playbackState.state == PlaybackState.STATE_PLAYING || playbackState.state == PlaybackState.STATE_BUFFERING)
+            } else return null
 
-                if (playbackState != null) {
-                    isPlaying = (playbackState.state == PlaybackState.STATE_PLAYING || playbackState.state == PlaybackState.STATE_BUFFERING)
-                }
-
-                if (metadata != null) {
-                    if (album == null) album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim()?.ifBlank { null }
-                    // Session artwork is usually higher resolution than the notification icon; keep the largest
-                    bitmap = listOfNotNull(
-                        metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART),
-                        metadata.getBitmap(MediaMetadata.METADATA_KEY_ART),
-                        bitmap
-                    ).maxByOrNull { it.width * it.height }
-                    if (title.isBlank()) title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
-                    if (artist.isBlank()) artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim().orEmpty()
-                }
+            if (metadata != null) {
+                album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim()?.ifBlank { null } ?: album
+                // Session artwork is usually higher resolution than the notification icon; keep the largest
+                bitmap = listOfNotNull(
+                    metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART),
+                    metadata.getBitmap(MediaMetadata.METADATA_KEY_ART),
+                    bitmap
+                ).maxByOrNull { it.width * it.height }
+                title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim()?.ifBlank { null } ?: title
+                artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim()?.ifBlank { null } ?: artist
             }
         } catch (_: Exception) {
-            // The session may be gone already; fall back to the notification's own fields
+            return null
         }
 
         if (title.isBlank() || artist.isBlank()) return null

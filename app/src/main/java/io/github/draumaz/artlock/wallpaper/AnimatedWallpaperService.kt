@@ -1,14 +1,16 @@
 package io.github.draumaz.artlock.wallpaper
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
+import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.util.Log
 import android.view.SurfaceHolder
 import io.github.draumaz.artlock.App
 import io.github.draumaz.artlock.data.model.WallpaperContent
 import io.github.draumaz.artlock.data.model.WallpaperContentType
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,11 +19,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
  * The live wallpaper. (The "Animated" name is historical; it's kept because renaming the service
@@ -58,33 +60,15 @@ class AnimatedWallpaperService : WallpaperService() {
             val store = (application as App).wallpaperStateStore
 
             engineScope.launch {
-                // DataStore for persistence/startup, plus the live flow for instant track changes
-                merge(store.contentFlow, (application as App).liveWallpaperFlow).collectLatest { content ->
-                    if (content.updatedAt >= (lastContent?.updatedAt ?: 0L)) {
-                        lastContent = content
-                        renderContent(content)
-                    }
-                }
-            }
-            engineScope.launch {
-                store.dimLevelFlow.collectLatest { level ->
-                    currentDimLevel = level
-                    lastContent?.let { renderContent(it) }
-                }
-            }
-            engineScope.launch {
-                store.blurLevelFlow.collectLatest { level ->
-                    currentBlurLevel = level
-                    lastContent?.let { renderContent(it) }
-                }
-            }
-            engineScope.launch {
-                store.defaultWallpaperFlow.collectLatest { path ->
-                    defaultWallpaperPath = path
-                    val content = lastContent
-                    if (content == null || content.contentType == WallpaperContentType.NONE || content.trackTitle.isNullOrBlank()) {
-                        renderContent(content ?: WallpaperContent(contentType = WallpaperContentType.NONE))
-                    }
+                combine(store.contentFlow, store.defaultWallpaperFlow, store.dimLevelFlow, store.blurLevelFlow) {
+                        content, background, dim, blur ->
+                    RenderState(content, background, dim, blur)
+                }.distinctUntilChanged().collectLatest { state ->
+                    currentDimLevel = state.dim
+                    currentBlurLevel = state.blur
+                    defaultWallpaperPath = state.background
+                    lastContent = state.content
+                    renderContent(state.content)
                 }
             }
         }
@@ -111,6 +95,7 @@ class AnimatedWallpaperService : WallpaperService() {
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             super.onSurfaceDestroyed(holder)
+            transitionJob?.cancel()
             surfaceReady = false
             currentHolder = null
         }
@@ -125,10 +110,8 @@ class AnimatedWallpaperService : WallpaperService() {
 
         private fun renderContent(content: WallpaperContent) {
             val holder = currentHolder ?: return
-            when (content.contentType) {
-                WallpaperContentType.STATIC -> renderStatic(holder, content.staticImagePath ?: return)
-                WallpaperContentType.NONE -> renderNone(holder, content)
-            }
+            val path = content.artPath()
+            if (path == null) renderNone(holder) else renderStatic(holder, path)
         }
 
         private fun renderStatic(holder: SurfaceHolder, path: String) {
@@ -139,7 +122,8 @@ class AnimatedWallpaperService : WallpaperService() {
 
             // Same image: just redraw with the current effect levels
             val shownBitmap = currentBitmap
-            if (transitionJob?.isActive != true && shownBitmap != null && currentPath == path) {
+            if (shownBitmap != null && currentPath == path) {
+                transitionJob?.cancel()
                 currentBlurToApply = targetBlur
                 currentDimToApply = targetDim
                 imageRenderer.draw(holder, shownBitmap, targetDim, targetBlur)
@@ -153,7 +137,7 @@ class AnimatedWallpaperService : WallpaperService() {
                     decodeSampledBitmap(path, frame.width().coerceAtLeast(1), frame.height().coerceAtLeast(1))
                 }
                 if (newBitmap == null) {
-                    currentBitmap?.let { imageRenderer.draw(holder, it, currentDimToApply, currentBlurToApply) }
+                    renderNone(holder, failedPath = path)
                     return@launch
                 }
 
@@ -162,6 +146,8 @@ class AnimatedWallpaperService : WallpaperService() {
                 val sourceDim = currentDimToApply
                 currentBitmap = newBitmap
                 currentPath = path
+                currentBlurToApply = targetBlur
+                currentDimToApply = targetDim
 
                 if (oldBitmap != null) {
                     try {
@@ -174,16 +160,14 @@ class AnimatedWallpaperService : WallpaperService() {
                     }
                 }
                 imageRenderer.draw(holder, newBitmap, targetDim, targetBlur)
-                currentBlurToApply = targetBlur
-                currentDimToApply = targetDim
             }
         }
 
-        private fun renderNone(holder: SurfaceHolder, content: WallpaperContent) {
+        private fun renderNone(holder: SurfaceHolder, failedPath: String? = null) {
             // Nothing playing: show the user's background if they set one
-            val defaultPath = defaultWallpaperPath
-            if (defaultPath != null && File(defaultPath).exists()) {
-                renderContent(WallpaperContent(contentType = WallpaperContentType.STATIC, staticImagePath = defaultPath, updatedAt = content.updatedAt))
+            val defaultPath = fallbackPath(defaultWallpaperPath, failedPath)
+            if (defaultPath != null) {
+                renderStatic(holder, defaultPath)
                 return
             }
 
@@ -192,14 +176,14 @@ class AnimatedWallpaperService : WallpaperService() {
             transitionJob = engineScope.launch {
                 val bitmapToFade = currentBitmap
                 if (bitmapToFade == null) {
-                    drawBlack(holder)
+                    imageRenderer.clear(holder)
                     return@launch
                 }
                 val blur = currentBlurToApply
                 val dim = currentDimToApply
                 animate(FADE_OUT_MS) { progress -> imageRenderer.drawFadeOut(holder, bitmapToFade, progress, dim, blur) }
                 // The animation stops early while not visible, so make sure the end state is drawn
-                drawBlack(holder)
+                imageRenderer.clear(holder)
                 bitmapToFade.recycle()
                 currentBitmap = null
                 currentPath = null
@@ -208,18 +192,12 @@ class AnimatedWallpaperService : WallpaperService() {
             }
         }
 
-        private fun drawBlack(holder: SurfaceHolder) {
-            holder.lockHardwareCanvas()?.let { canvas ->
-                canvas.drawColor(Color.BLACK)
-                holder.unlockCanvasAndPost(canvas)
-            }
-        }
-
         /** Calls [frame] with progress 0..1 about every 16ms for [durationMs], while visible. */
         private suspend fun animate(durationMs: Long, frame: (Float) -> Unit) {
-            val startTime = System.currentTimeMillis()
+            if (!ValueAnimator.areAnimatorsEnabled()) return
+            val startTime = SystemClock.uptimeMillis()
             while (currentCoroutineContext().isActive && isVisible) {
-                val progress = ((System.currentTimeMillis() - startTime).toFloat() / durationMs).coerceIn(0f, 1f)
+                val progress = ((SystemClock.uptimeMillis() - startTime).toFloat() / durationMs).coerceIn(0f, 1f)
                 frame(progress)
                 if (progress >= 1f) break
                 delay(16)
@@ -243,7 +221,8 @@ class AnimatedWallpaperService : WallpaperService() {
 
         private fun calculateInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
             var inSampleSize = 1
-            while (height / (inSampleSize * 2) >= reqHeight && width / (inSampleSize * 2) >= reqWidth) {
+            while ((height / (inSampleSize * 2) >= reqHeight && width / (inSampleSize * 2) >= reqWidth) ||
+                (width / inSampleSize).toLong() * (height / inSampleSize) > 8_000_000L) {
                 inSampleSize *= 2
             }
             return inSampleSize
@@ -256,3 +235,12 @@ class AnimatedWallpaperService : WallpaperService() {
         const val FADE_OUT_MS = 600L
     }
 }
+
+
+private data class RenderState(val content: WallpaperContent, val background: String?, val dim: Int, val blur: Int)
+
+internal fun WallpaperContent.artPath(): String? =
+    staticImagePath?.takeIf { !trackTitle.isNullOrBlank() && contentType == WallpaperContentType.STATIC }
+
+internal fun fallbackPath(background: String?, failedPath: String?): String? =
+    background?.takeUnless { it == failedPath }

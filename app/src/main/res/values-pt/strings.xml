@@ -8,8 +8,9 @@
     <string name="toast_wallpaper_saved">Fundo salvo</string>
     <string name="live_status_header">Tocando agora</string>
     <string name="dimming_section_title">Efeitos</string>
-    <string name="actions_section_title">Ações</string>
-    <string name="permissions_section_title">Permissões</string>
+    <string name="actions_section_title">Configuração</string>
+    <string name="support_kofi">Apoiar no Ko-fi</string>
+    <string name="action_unavailable">Esta ação não está disponível neste dispositivo</string>
     <string name="navigate_up">Voltar</string>
     <string name="app_selection_title">Apps de Música</string>
     <string name="search_apps_hint">Pesquisar aplicativos&#8230;</string>

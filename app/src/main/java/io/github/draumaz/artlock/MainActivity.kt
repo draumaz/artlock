@@ -1,6 +1,7 @@
 package io.github.draumaz.artlock
 
 import android.app.WallpaperManager
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -69,6 +70,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -99,34 +105,62 @@ import io.github.draumaz.artlock.ui.navPopEnter
 import io.github.draumaz.artlock.ui.navPopExit
 import io.github.draumaz.artlock.ui.theme.ArtlockTheme
 import io.github.draumaz.artlock.wallpaper.AnimatedWallpaperService
+import io.github.draumaz.artlock.wallpaper.artPath
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
+    private var importJob: Job? = null
+
+    private fun openPicker(action: () -> Unit): Boolean = try {
+        action()
+        true
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(this, R.string.action_unavailable, Toast.LENGTH_SHORT).show()
+        false
+    } catch (_: SecurityException) {
+        Toast.makeText(this, R.string.action_unavailable, Toast.LENGTH_SHORT).show()
+        false
+    }
+
     private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            lifecycleScope.launch {
-                val savedPath = withContext(Dispatchers.IO) {
-                    val file = File(filesDir, "default_wallpaper_${System.currentTimeMillis()}.jpg")
+            importJob?.cancel()
+            importJob = lifecycleScope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    var pending: File? = null
                     try {
-                        val input = contentResolver.openInputStream(uri) ?: return@withContext null
+                        val file = File.createTempFile("default_wallpaper_", ".img", filesDir)
+                        pending = file
+                        val input = contentResolver.openInputStream(uri) ?: return@withContext false
                         input.use { source -> FileOutputStream(file).use { source.copyTo(it) } }
-                        // Only remove the previous background once the new one is safely copied
-                        filesDir.listFiles { f -> f.name.startsWith("default_wallpaper_") && f != file }?.forEach { it.delete() }
-                        file.absolutePath
+                        if (decodeThumbnail(file.path) == null) return@withContext false
+                        val old = (application as App).wallpaperStateStore.saveDefaultWallpaper(file.path)
+                        pending = null
+                        old?.let(::File)?.takeIf {
+                            it.parentFile == filesDir && it.name.startsWith("default_wallpaper_")
+                        }?.delete()
+                        true
+                    } catch (e: CancellationException) {
+                        // A preference write may already have committed.
+                        pending = null
+                        throw e
                     } catch (e: Exception) {
-                        Log.w("MainActivity", "Failed to copy background image", e)
-                        file.delete()
-                        null
+                        Log.w("MainActivity", "Failed to save background", e)
+                        false
+                    } finally {
+                        pending?.delete()
                     }
                 }
 
-                if (savedPath != null) {
-                    (application as App).wallpaperStateStore.saveDefaultWallpaper(savedPath)
+                if (saved) {
                     Toast.makeText(this@MainActivity, R.string.toast_wallpaper_saved, Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this@MainActivity, R.string.toast_wallpaper_failed, Toast.LENGTH_SHORT).show()
@@ -156,8 +190,8 @@ class MainActivity : ComponentActivity() {
                     composable("main") {
                         TransitionCorners {
                             MainScreen(
-                                onNavigateToAppSelection = { navController.navigate("app_selection") },
-                                onPickImage = { pickImageLauncher.launch("image/*") }
+                                onNavigateToAppSelection = { navController.navigate("app_selection") { launchSingleTop = true } },
+                                onPickImage = { openPicker { pickImageLauncher.launch("image/*") } }
                             )
                         }
                     }
@@ -167,9 +201,9 @@ class MainActivity : ComponentActivity() {
                             val supportedPackages by app.wallpaperStateStore.supportedPackagesFlow.collectAsStateWithLifecycle(initialValue = null)
                             AppSelectionScreen(
                                 selectedPackages = supportedPackages,
-                                onPackagesChanged = { newSet ->
+                                onPackageChanged = { name, enabled ->
                                     lifecycleScope.launch {
-                                        app.wallpaperStateStore.saveSupportedPackages(newSet)
+                                        app.wallpaperStateStore.setPackageEnabled(name, enabled)
                                     }
                                 },
                                 onBack = { navController.popBackStack() }
@@ -195,7 +229,7 @@ class MainActivity : ComponentActivity() {
         val dimLevel by app.wallpaperStateStore.dimLevelFlow.collectAsStateWithLifecycle(initialValue = 30)
         val blurLevel by app.wallpaperStateStore.blurLevelFlow.collectAsStateWithLifecycle(initialValue = 0)
         val defaultWallpaperPath by app.wallpaperStateStore.defaultWallpaperFlow.collectAsStateWithLifecycle(initialValue = null)
-        val onlineLookupEnabled by app.wallpaperStateStore.onlineLookupEnabledFlow.collectAsStateWithLifecycle(initialValue = true)
+        val onlineLookupEnabled by app.wallpaperStateStore.onlineLookupEnabledFlow.collectAsStateWithLifecycle(initialValue = null)
 
         val lifecycleOwner = LocalLifecycleOwner.current
         DisposableEffect(lifecycleOwner) {
@@ -249,49 +283,37 @@ class MainActivity : ComponentActivity() {
                     stringResource(R.string.app_name),
                     style = MaterialTheme.typography.displaySmall,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp)
+                    modifier = Modifier.padding(start = 4.dp, top = 24.dp, bottom = 16.dp)
                 )
-                SectionHeader(stringResource(R.string.permissions_section_title))
+                NowPlayingItem(wallpaperContent.takeIf { isNotificationEnabled })
+                SectionHeader(stringResource(R.string.actions_section_title))
                 NotificationAccessItem(
                     enabled = isNotificationEnabled,
                     onClick = {
-                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        openPicker { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
                     }
                 )
 
-                SectionHeader(stringResource(R.string.live_status_header))
-                NowPlayingItem(wallpaperContent)
-
-                SectionHeader(stringResource(R.string.actions_section_title))
-                val showingTrackArt = wallpaperContent?.trackTitle != null && wallpaperContent?.staticImagePath != null
+                Spacer(Modifier.height(8.dp))
+                val artPath = wallpaperContent?.artPath()?.takeIf { isNotificationEnabled }
+                val showingTrackArt = artPath != null
                 ActionsGroup(
                     backgroundImagePath = defaultWallpaperPath,
                     // What the wallpaper is showing: the playing track's art, else the background
-                    wallpaperImagePath = wallpaperContent?.staticImagePath ?: defaultWallpaperPath,
+                    wallpaperImagePath = artPath ?: defaultWallpaperPath,
                     isWallpaperActive = isWallpaperActive,
                     // Only track art is previewed with the effects; the background is shown as-is
                     blurLevel = if (showingTrackArt) blurLevel else 0,
                     dimLevel = if (showingTrackArt) dimLevel else 0,
                     onPickImage = onPickImage,
                     onSetWallpaper = {
-                        wasWallpaperPickerLaunched = true
                         wasWallpaperActiveBeforePicker = isWallpaperActive
                         val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
                             putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(this@MainActivity, AnimatedWallpaperService::class.java))
                         }
-                        startActivity(intent)
+                        wasWallpaperPickerLaunched = openPicker { startActivity(intent) }
                     },
                     onNavigateToAppSelection = onNavigateToAppSelection
-                )
-
-                SectionHeader(stringResource(R.string.artwork_section_title))
-                OnlineLookupItem(
-                    enabled = onlineLookupEnabled,
-                    onEnabledChange = { enabled ->
-                        lifecycleScope.launch {
-                            app.wallpaperStateStore.saveOnlineLookupEnabled(enabled)
-                        }
-                    }
                 )
 
                 SectionHeader(stringResource(R.string.dimming_section_title))
@@ -309,6 +331,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 )
+
+                SectionHeader(stringResource(R.string.artwork_section_title))
+                onlineLookupEnabled?.let { online ->
+                    OnlineLookupItem(
+                        enabled = online,
+                        onEnabledChange = { enabled ->
+                            lifecycleScope.launch {
+                                app.wallpaperStateStore.saveOnlineLookupEnabled(enabled)
+                            }
+                        }
+                    )
+                }
 
                 VersionFooter()
             }
@@ -342,7 +376,7 @@ fun SectionHeader(title: String) {
         text = title,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 8.dp)
+        modifier = Modifier.semantics { heading() }.padding(start = 12.dp, top = 20.dp, bottom = 8.dp)
     )
 }
 
@@ -439,28 +473,38 @@ fun NotificationAccessItem(enabled: Boolean, onClick: () -> Unit) {
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun NowPlayingItem(content: WallpaperContent?) {
-    val artwork by produceState<ImageBitmap?>(initialValue = null, content?.staticImagePath) {
-        value = content?.staticImagePath?.let { path -> withContext(Dispatchers.IO) { decodeThumbnail(path) } }
-    }
     val title = content?.trackTitle
-
-    SegmentedListItem(
-        shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
-        contentPadding = OptionPadding,
-        leadingContent = { NowPlayingArt(art = artwork.takeIf { title != null }, spinning = title != null) },
-        trailingContent = if (title != null) {
-            { ArtworkDetails(content) }
-        } else {
-            null
-        },
-        supportingContent = {
-            Text(
-                if (title != null) content.trackArtist ?: "-"
-                else stringResource(R.string.nothing_playing_summary)
-            )
-        }
+    val artwork = rememberThumbnail(content?.artPath(), 256)
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = colors.primaryContainer,
+        contentColor = colors.onPrimaryContainer,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Text(title ?: stringResource(R.string.nothing_playing))
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NowPlayingArt(artwork, spinning = artwork != null, size = 72.dp)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.live_status_header), style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        title ?: stringResource(R.string.nothing_playing),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(vertical = 3.dp)
+                    )
+                    Text(
+                        content?.trackArtist ?: stringResource(R.string.nothing_playing_summary),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+            if (title != null) {
+                HorizontalDivider(Modifier.padding(vertical = 14.dp), color = colors.onPrimaryContainer.copy(alpha = 0.2f))
+                key(content.artPath()) { ArtworkDetails(content) }
+            }
+        }
     }
 }
 
@@ -494,9 +538,9 @@ private fun ArtworkDetails(content: WallpaperContent) {
     }
 
     // The source actually in use is highlighted; one that was considered but not used is dimmed
-    val neutral = MaterialTheme.colorScheme.onSurfaceVariant
-    val active = MaterialTheme.colorScheme.primary
-    val inactive = neutral.copy(alpha = 0.6f)
+    val neutral = MaterialTheme.colorScheme.onPrimaryContainer
+    val active = neutral
+    val inactive = neutral.copy(alpha = 0.85f)
     val lines = buildList {
         fileInfo?.let { add(DetailLine("${it.width}×${it.height} · ${Formatter.formatShortFileSize(context, it.bytes)}", neutral)) }
         when (content.artworkSource) {
@@ -510,11 +554,11 @@ private fun ArtworkDetails(content: WallpaperContent) {
             null -> if (content.staticImagePath == null) add(DetailLine("$appName: $systemArtwork", inactive))
         }
     }
-    Column(horizontalAlignment = Alignment.End) {
+    Column(horizontalAlignment = Alignment.Start) {
         lines.forEach { line ->
             Text(
                 line.text,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (line.emphasized) FontWeight.Bold else null,
                 color = line.color
             )
@@ -557,7 +601,7 @@ fun VersionFooter() {
         FilledTonalButton(onClick = { uriHandler.openUri("https://ko-fi.com/draumaz") }) {
             Icon(Icons.Default.Favorite, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
             Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-            Text("Support on Ko-fi")
+            Text(stringResource(R.string.support_kofi))
         }
     }
 }
@@ -641,11 +685,19 @@ fun NowPlayingArt(art: ImageBitmap?, spinning: Boolean, size: Dp = 56.dp) {
     }
 }
 
+@Composable
+private fun rememberThumbnail(path: String?, size: Int): ImageBitmap? = key(path, size) {
+    produceState<ImageBitmap?>(null) {
+        if (path != null) value = withContext(Dispatchers.IO) { decodeThumbnail(path, size) }
+    }.value
+}
+
 private fun decodeThumbnail(path: String, targetPx: Int = 168): ImageBitmap? = try {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     var sample = 1
-    while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) sample *= 2
+    while ((bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) ||
+        maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
     BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
 } catch (_: Exception) {
     null
@@ -663,11 +715,11 @@ fun ActionsGroup(
     onSetWallpaper: () -> Unit,
     onNavigateToAppSelection: () -> Unit
 ) {
-    val backgroundImage by produceState<ImageBitmap?>(initialValue = null, backgroundImagePath) {
-        value = backgroundImagePath?.let { path -> withContext(Dispatchers.IO) { decodeThumbnail(path, targetPx = 360) } }
-    }
-    val wallpaperImage by produceState<ImageBitmap?>(initialValue = null, wallpaperImagePath) {
-        value = wallpaperImagePath?.let { path -> withContext(Dispatchers.IO) { decodeThumbnail(path, targetPx = 360) } }
+    val backgroundImage = rememberThumbnail(backgroundImagePath, 480)
+    val wallpaperImage = when {
+        !isWallpaperActive -> null
+        wallpaperImagePath == backgroundImagePath -> backgroundImage
+        else -> rememberThumbnail(wallpaperImagePath, 480)
     }
     val actions = listOf(
         ActionItem(Icons.Default.Image, R.string.chip_background, R.string.btn_choose_default_photo, step = 1, onPickImage, image = backgroundImage, done = backgroundImagePath != null),
@@ -711,7 +763,7 @@ fun ActionsGroup(
                             .matchParentSize()
                             .background(
                                 Brush.horizontalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.75f), Color.Black.copy(alpha = 0.35f))
+                                    listOf(Color.Black.copy(alpha = 0.75f), Color.Black.copy(alpha = 0.6f))
                                 )
                             )
                     )
@@ -725,7 +777,7 @@ fun ActionsGroup(
                         colors = ListItemDefaults.segmentedColors(
                             containerColor = Color.Transparent,
                             contentColor = Color.White,
-                            supportingContentColor = Color.White.copy(alpha = 0.85f),
+                            supportingContentColor = Color.White,
                             overlineContentColor = Color.White,
                             trailingContentColor = Color.White
                         ),
@@ -764,7 +816,7 @@ private fun ActionListItem(
         },
         trailingContent = {
             if (action.done) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = successColor())
+                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = if (action.image != null) Color.White else successColor())
             } else {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
             }
@@ -796,7 +848,7 @@ private fun successColor(): Color =
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OnlineLookupItem(enabled: Boolean, onEnabledChange: (Boolean) -> Unit) {
-    var showDisableWarning by remember { mutableStateOf(false) }
+    var showDisableWarning by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     if (showDisableWarning) {
         AlertDialog(
@@ -822,13 +874,14 @@ fun OnlineLookupItem(enabled: Boolean, onEnabledChange: (Boolean) -> Unit) {
     val onToggle = { if (enabled) showDisableWarning = true else onEnabledChange(true) }
     SegmentedListItem(
         onClick = onToggle,
+        modifier = Modifier.semantics { toggleableState = ToggleableState(enabled) },
         shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
         contentPadding = OptionPadding,
         leadingContent = { LeadingIcon(Icons.Default.Public) },
         supportingContent = {
             Text(stringResource(if (enabled) R.string.online_lookup_enabled_summary else R.string.online_lookup_disabled_summary))
         },
-        trailingContent = { Switch(checked = enabled, onCheckedChange = { onToggle() }) }
+        trailingContent = { Switch(checked = enabled, onCheckedChange = null) }
     ) {
         Text(stringResource(R.string.online_lookup_title))
     }
@@ -872,20 +925,26 @@ fun SliderItem(
     value: Int,
     onValueChange: (Float) -> Unit
 ) {
+    var pending by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(value) { if (pending == value) pending = null }
+    val display = pending ?: value
+    val slider = remember { SliderState(value = display.toFloat(), trackRange = 0f..100f) }
+    LaunchedEffect(value, pending == null) { if (pending == null) slider.value = value.toFloat() }
     SegmentedListItem(
         shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
         contentPadding = OptionPadding,
         verticalAlignment = Alignment.Top,
         leadingContent = { LeadingIcon(icon) },
         supportingContent = {
-            val state = remember { SliderState(value = value.toFloat(), trackRange = 0f..100f) }
-            // Follow the saved value (e.g. once it loads from DataStore)
-            LaunchedEffect(value) { state.value = value.toFloat() }
             Slider(
-                state = state,
+                modifier = Modifier.semantics { contentDescription = title },
+                state = slider,
                 onValueChange = {
-                    state.value = it
-                    onValueChange(it)
+                    slider.value = it
+                    pending = it.roundToInt()
+                },
+                onValueChangeFinished = {
+                    pending?.let { if (it != value) onValueChange(it.toFloat()) else pending = null }
                 }
             )
         }
@@ -895,7 +954,7 @@ fun SliderItem(
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(title, modifier = Modifier.weight(1f))
             Text(
-                stringResource(R.string.percent_value, value),
+                stringResource(R.string.percent_value, display),
                 style = MaterialTheme.typography.labelLarge
             )
         }
@@ -908,11 +967,10 @@ fun SettingsPreview() {
     ArtlockTheme {
         Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(modifier = Modifier.padding(16.dp)) {
-                SectionHeader("Permissions")
-                NotificationAccessItem(enabled = false, onClick = {})
-                SectionHeader("Now Playing")
                 NowPlayingItem(null)
-                SectionHeader("Actions")
+                SectionHeader("Setup")
+                NotificationAccessItem(enabled = false, onClick = {})
+                Spacer(Modifier.height(8.dp))
                 ActionsGroup(backgroundImagePath = null, wallpaperImagePath = null, isWallpaperActive = true, blurLevel = 10, dimLevel = 30, onPickImage = {}, onSetWallpaper = {}, onNavigateToAppSelection = {})
                 SectionHeader("Artwork")
                 OnlineLookupItem(enabled = true, onEnabledChange = {})

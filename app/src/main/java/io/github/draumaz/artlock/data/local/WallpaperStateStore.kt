@@ -12,6 +12,8 @@ import io.github.draumaz.artlock.data.model.ArtworkSource
 import io.github.draumaz.artlock.data.model.WallpaperContent
 import io.github.draumaz.artlock.data.model.WallpaperContentType
 import io.github.draumaz.artlock.notification.SupportedMusicApps
+import io.github.draumaz.artlock.notification.PlaybackSettings
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -84,6 +86,11 @@ class WallpaperStateStore(
         prefs[Keys.ONLINE_LOOKUP_ENABLED] ?: true
     }
 
+    internal val playbackSettings = context.dataStore.data.map {
+        PlaybackSettings(it[Keys.SUPPORTED_PACKAGES] ?: SupportedMusicApps.packages,
+            it[Keys.ONLINE_LOOKUP_ENABLED] ?: true)
+    }.distinctUntilChanged()
+
     suspend fun save(content: WallpaperContent) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TRACK_TITLE] = content.trackTitle.orEmpty()
@@ -99,21 +106,14 @@ class WallpaperStateStore(
         }
     }
 
-    /** Saves the user's background, and shows it right away if nothing is playing. */
-    suspend fun saveDefaultWallpaper(path: String) {
+    // Idle content is NONE. Always resolve its background from the latest preference.
+    suspend fun saveDefaultWallpaper(path: String): String? {
+        var old: String? = null
         context.dataStore.edit { prefs ->
+            old = prefs[Keys.DEFAULT_WALLPAPER_PATH]
             prefs[Keys.DEFAULT_WALLPAPER_PATH] = path
-
-            val currentType = prefs[Keys.CONTENT_TYPE] ?: WallpaperContentType.NONE.name
-            val currentTrack = prefs[Keys.TRACK_TITLE]
-            if (currentType == WallpaperContentType.NONE.name || (currentType == WallpaperContentType.STATIC.name && currentTrack.isNullOrBlank())) {
-                prefs[Keys.CONTENT_TYPE] = WallpaperContentType.STATIC.name
-                prefs[Keys.STATIC_IMAGE_PATH] = path
-                prefs[Keys.UPDATED_AT] = System.currentTimeMillis()
-                prefs[Keys.TRACK_TITLE] = ""
-                prefs[Keys.TRACK_ARTIST] = ""
-            }
         }
+        return old
     }
 
     suspend fun saveDimLevel(level: Int) {
@@ -128,9 +128,10 @@ class WallpaperStateStore(
         }
     }
 
-    suspend fun saveSupportedPackages(packages: Set<String>) {
+    suspend fun setPackageEnabled(name: String, enabled: Boolean) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.SUPPORTED_PACKAGES] = packages
+            val current = prefs[Keys.SUPPORTED_PACKAGES] ?: SupportedMusicApps.packages
+            prefs[Keys.SUPPORTED_PACKAGES] = if (enabled) current + name else current - name
         }
     }
 

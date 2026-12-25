@@ -12,15 +12,15 @@ class ArtworkRepositoryImpl(
 ) : ArtworkRepository {
 
     // Only definitive answers (found / not found) are cached; network and HTTP errors are retried
-    private val cache = LruCache<String, LookupResult>(100)
+    private val cache = LruCache<Triple<String, String, String?>, LookupResult>(100)
 
     override suspend fun resolveArtwork(trackInfo: TrackInfo): LookupResult {
         val cleanArtist = cleanText(trackInfo.artist)
         val cleanTitle = cleanText(trackInfo.title)
-        if (cleanArtist.isBlank()) return LookupResult.Error("Missing artist")
+        if (cleanArtist.isBlank() || cleanTitle.isBlank()) return LookupResult.Error("Missing metadata")
 
         // The same song can have different artwork on a single and on an album
-        val cacheKey = "$cleanArtist-$cleanTitle-${trackInfo.album.orEmpty()}"
+        val cacheKey = Triple(cleanArtist, cleanTitle, trackInfo.album)
         cache.get(cacheKey)?.let { return it }
 
         return try {
@@ -73,13 +73,16 @@ class ArtworkRepositoryImpl(
             val playingFromAlbum = wantedAlbum != null && !isSingleOrEp(album) &&
                 wantedAlbum != title?.let { cleanText(it).lowercase() }
 
+            val wantedTitle = title?.let { cleanText(it).lowercase() }
             return results
-                .filter { it.artworkUrl100 != null }
+                .filter { !it.artworkUrl100.isNullOrBlank() }
                 .maxByOrNull { result ->
                     val name = result.artistName?.lowercase()
                     val collection = result.collectionName?.let { cleanText(it).lowercase() }
                     var score = 0
-                    if (name != null && (name.contains(wantedArtist) || wantedArtist.contains(name))) score += 4
+                    if (!name.isNullOrBlank() && (name.contains(wantedArtist) || wantedArtist.contains(name))) score += 16
+                    if (wantedTitle != null && result.trackName?.let { cleanText(it).lowercase() } == wantedTitle) score += 8
+                    if (name == wantedArtist) score += 4
                     if (wantedAlbum != null && collection == wantedAlbum) score += 2
                     if (playingFromAlbum && result.collectionName?.let(::isSingleOrEp) == false) score += 1
                     score
