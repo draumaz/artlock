@@ -12,6 +12,10 @@ import android.os.Build
 import android.view.SurfaceHolder
 import androidx.core.graphics.scale
 
+// Shared with the Step 2 preview so both paths use the same effect strength.
+internal fun blurRadiusPx(level: Int) = level * 2.5f
+internal fun legacyBlurScale(level: Int) = 1f / (1f + level * 0.2f)
+
 /** Draws a bitmap center-cropped to the wallpaper surface, with optional blur and dimming. */
 class WallpaperImageRenderer {
 
@@ -106,7 +110,7 @@ class WallpaperImageRenderer {
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
     private fun drawBlurredWithRenderEffect(canvas: Canvas, bitmap: Bitmap, blurPercentage: Int, slot: Int) {
         // 0-100% maps to a 0-250px blur radius
-        val radius = blurPercentage * 2.5f
+        val radius = blurRadiusPx(blurPercentage)
         val node = blurNodes[slot] as? RenderNode ?: RenderNode("ArtlockBlur$slot").also { blurNodes[slot] = it }
         node.setPosition(0, 0, canvas.width, canvas.height)
         node.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
@@ -122,7 +126,7 @@ class WallpaperImageRenderer {
             cached.scaled
         } else {
             // Stronger blur = smaller copy; bilinear upscaling smooths it out
-            val scale = 1f / (1f + blurPercentage * 0.2f)
+            val scale = legacyBlurScale(blurPercentage)
             bitmap.scale(
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
                 (bitmap.height * scale).toInt().coerceAtLeast(1)

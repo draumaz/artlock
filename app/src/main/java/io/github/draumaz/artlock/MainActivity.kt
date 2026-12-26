@@ -55,13 +55,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -87,6 +87,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.graphics.scale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -98,7 +99,6 @@ import androidx.navigation.compose.rememberNavController
 import io.github.draumaz.artlock.data.model.ArtworkSource
 import io.github.draumaz.artlock.data.model.WallpaperContent
 import io.github.draumaz.artlock.ui.AppSelectionScreen
-import io.github.draumaz.artlock.ui.TransitionCorners
 import io.github.draumaz.artlock.ui.navEnter
 import io.github.draumaz.artlock.ui.navExit
 import io.github.draumaz.artlock.ui.navPopEnter
@@ -106,6 +106,8 @@ import io.github.draumaz.artlock.ui.navPopExit
 import io.github.draumaz.artlock.ui.theme.ArtlockTheme
 import io.github.draumaz.artlock.wallpaper.AnimatedWallpaperService
 import io.github.draumaz.artlock.wallpaper.artPath
+import io.github.draumaz.artlock.wallpaper.blurRadiusPx
+import io.github.draumaz.artlock.wallpaper.legacyBlurScale
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.roundToInt
@@ -182,33 +184,32 @@ class MainActivity : ComponentActivity() {
                 NavHost(
                     navController = navController,
                     startDestination = "main",
-                    enterTransition = navEnter,
-                    exitTransition = navExit,
-                    popEnterTransition = navPopEnter,
-                    popExitTransition = navPopExit
+                    modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainer),
+                    enterTransition = { navEnter() },
+                    exitTransition = { navExit() },
+                    popEnterTransition = { navPopEnter() },
+                    popExitTransition = { navPopExit() },
+                    predictivePopEnterTransition = { navPopEnter() },
+                    predictivePopExitTransition = { edge -> navPopExit(edge) }
                 ) {
                     composable("main") {
-                        TransitionCorners {
-                            MainScreen(
-                                onNavigateToAppSelection = { navController.navigate("app_selection") { launchSingleTop = true } },
-                                onPickImage = { openPicker { pickImageLauncher.launch("image/*") } }
-                            )
-                        }
+                        MainScreen(
+                            onNavigateToAppSelection = { navController.navigate("app_selection") { launchSingleTop = true } },
+                            onPickImage = { openPicker { pickImageLauncher.launch("image/*") } }
+                        )
                     }
                     composable("app_selection") {
-                        TransitionCorners {
-                            // Null until loaded, so a toggle can't be applied to an empty set and wipe the saved selection
-                            val supportedPackages by app.wallpaperStateStore.supportedPackagesFlow.collectAsStateWithLifecycle(initialValue = null)
-                            AppSelectionScreen(
-                                selectedPackages = supportedPackages,
-                                onPackageChanged = { name, enabled ->
-                                    lifecycleScope.launch {
-                                        app.wallpaperStateStore.setPackageEnabled(name, enabled)
-                                    }
-                                },
-                                onBack = { navController.popBackStack() }
-                            )
-                        }
+                        // Null until loaded, so a toggle can't be applied to an empty set and wipe the saved selection
+                        val supportedPackages by app.wallpaperStateStore.supportedPackagesFlow.collectAsStateWithLifecycle(initialValue = null)
+                        AppSelectionScreen(
+                            selectedPackages = supportedPackages,
+                            onPackageChanged = { name, enabled ->
+                                lifecycleScope.launch {
+                                    app.wallpaperStateStore.setPackageEnabled(name, enabled)
+                                }
+                            },
+                            onBack = { navController.popBackStack() }
+                        )
                     }
                 }
             }
@@ -228,6 +229,8 @@ class MainActivity : ComponentActivity() {
         val wallpaperContent by app.wallpaperStateStore.contentFlow.collectAsStateWithLifecycle(initialValue = null)
         val dimLevel by app.wallpaperStateStore.dimLevelFlow.collectAsStateWithLifecycle(initialValue = 30)
         val blurLevel by app.wallpaperStateStore.blurLevelFlow.collectAsStateWithLifecycle(initialValue = 0)
+        val dim = rememberEffectSlider(dimLevel)
+        val blur = rememberEffectSlider(blurLevel)
         val defaultWallpaperPath by app.wallpaperStateStore.defaultWallpaperFlow.collectAsStateWithLifecycle(initialValue = null)
         val onlineLookupEnabled by app.wallpaperStateStore.onlineLookupEnabledFlow.collectAsStateWithLifecycle(initialValue = null)
 
@@ -296,15 +299,14 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(8.dp))
                 val artPath = wallpaperContent?.artPath()?.takeIf { isNotificationEnabled }
-                val showingTrackArt = artPath != null
                 ActionsGroup(
                     backgroundImagePath = defaultWallpaperPath,
                     // What the wallpaper is showing: the playing track's art, else the background
                     wallpaperImagePath = artPath ?: defaultWallpaperPath,
                     isWallpaperActive = isWallpaperActive,
-                    // Only track art is previewed with the effects; the background is shown as-is
-                    blurLevel = if (showingTrackArt) blurLevel else 0,
-                    dimLevel = if (showingTrackArt) dimLevel else 0,
+                    // Step 2 previews effects even when the selected background is the sample.
+                    blurLevel = blur.value.roundToInt(),
+                    dimLevel = dim.value.roundToInt(),
                     onPickImage = onPickImage,
                     onSetWallpaper = {
                         wasWallpaperActiveBeforePicker = isWallpaperActive
@@ -318,16 +320,16 @@ class MainActivity : ComponentActivity() {
 
                 SectionHeader(stringResource(R.string.dimming_section_title))
                 AppearanceGroup(
-                    dimLevel = dimLevel,
+                    dim = dim,
                     onDimChange = { newValue ->
                         lifecycleScope.launch {
-                            app.wallpaperStateStore.saveDimLevel(newValue.toInt())
+                            app.wallpaperStateStore.saveDimLevel(newValue)
                         }
                     },
-                    blurLevel = blurLevel,
+                    blur = blur,
                     onBlurChange = { newValue ->
                         lifecycleScope.launch {
-                            app.wallpaperStateStore.saveBlurLevel(newValue.toInt())
+                            app.wallpaperStateStore.saveBlurLevel(newValue)
                         }
                     }
                 )
@@ -734,22 +736,26 @@ fun ActionsGroup(
                 // Show the chosen image behind the row, under a scrim that keeps the text legible.
                 // The shape is held constant so the image's clip always matches the row.
                 Box(modifier = Modifier.clip(shapes.shape)) {
-                    // The wallpaper preview gets the same blur and dimming as the wallpaper. The
-                    // row is about screen-width, so the wallpaper's px radius carries over as-is.
-                    val blurRadius = with(LocalDensity.current) { (blurLevel * 2.5f).toDp() }
+                    val level = if (action.imageShowsEffects) blurLevel else 0
+                    val useRenderEffect = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    val preview = if (!useRenderEffect && level > 0) {
+                        // Mirror the wallpaper renderer's bilinear blur on Android 9–11.
+                        remember(image, level) {
+                            val scale = legacyBlurScale(level)
+                            image.asAndroidBitmap().scale(
+                                (image.width * scale).toInt().coerceAtLeast(1),
+                                (image.height * scale).toInt().coerceAtLeast(1)
+                            ).asImageBitmap()
+                        }
+                    } else image
+                    val radius = with(LocalDensity.current) { blurRadiusPx(level).toDp() }
                     Image(
-                        bitmap = image,
+                        bitmap = preview,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .matchParentSize()
-                            .then(
-                                if (action.imageShowsEffects && blurLevel > 0) {
-                                    Modifier.blur(blurRadius, BlurredEdgeTreatment.Unbounded)
-                                } else {
-                                    Modifier
-                                }
-                            )
+                        modifier = Modifier.matchParentSize().then(
+                            if (useRenderEffect && level > 0) Modifier.blur(radius) else Modifier
+                        )
                     )
                     if (action.imageShowsEffects && dimLevel > 0) {
                         Box(
@@ -889,11 +895,19 @@ fun OnlineLookupItem(enabled: Boolean, onEnabledChange: (Boolean) -> Unit) {
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun AppearanceGroup(
-    dimLevel: Int,
-    onDimChange: (Float) -> Unit,
-    blurLevel: Int,
-    onBlurChange: (Float) -> Unit
+private fun rememberEffectSlider(saved: Int): SliderState {
+    val slider = remember { SliderState(value = saved.toFloat(), trackRange = 0f..100f) }
+    LaunchedEffect(saved) { slider.value = saved.toFloat() }
+    return slider
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun AppearanceGroup(
+    dim: SliderState,
+    onDimChange: (Int) -> Unit,
+    blur: SliderState,
+    onBlurChange: (Int) -> Unit
 ) {
     SegmentedGroup {
         SliderItem(
@@ -901,7 +915,7 @@ fun AppearanceGroup(
             count = 2,
             icon = Icons.Default.BlurOn,
             title = stringResource(R.string.chip_blur),
-            value = blurLevel,
+            slider = blur,
             onValueChange = onBlurChange
         )
         SliderItem(
@@ -909,7 +923,7 @@ fun AppearanceGroup(
             count = 2,
             icon = Icons.Default.Brightness6,
             title = stringResource(R.string.chip_dimming),
-            value = dimLevel,
+            slider = dim,
             onValueChange = onDimChange
         )
     }
@@ -917,19 +931,14 @@ fun AppearanceGroup(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun SliderItem(
+private fun SliderItem(
     index: Int,
     count: Int,
     icon: ImageVector,
     title: String,
-    value: Int,
-    onValueChange: (Float) -> Unit
+    slider: SliderState,
+    onValueChange: (Int) -> Unit
 ) {
-    var pending by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(value) { if (pending == value) pending = null }
-    val display = pending ?: value
-    val slider = remember { SliderState(value = display.toFloat(), trackRange = 0f..100f) }
-    LaunchedEffect(value, pending == null) { if (pending == null) slider.value = value.toFloat() }
     SegmentedListItem(
         shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
         contentPadding = OptionPadding,
@@ -939,13 +948,8 @@ fun SliderItem(
             Slider(
                 modifier = Modifier.semantics { contentDescription = title },
                 state = slider,
-                onValueChange = {
-                    slider.value = it
-                    pending = it.roundToInt()
-                },
-                onValueChangeFinished = {
-                    pending?.let { if (it != value) onValueChange(it.toFloat()) else pending = null }
-                }
+                onValueChange = { slider.value = it },
+                onValueChangeFinished = { onValueChange(slider.value.roundToInt()) }
             )
         }
     ) {
@@ -954,13 +958,14 @@ fun SliderItem(
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(title, modifier = Modifier.weight(1f))
             Text(
-                stringResource(R.string.percent_value, display),
+                stringResource(R.string.percent_value, slider.value.roundToInt()),
                 style = MaterialTheme.typography.labelLarge
             )
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Preview(showBackground = true)
 @Composable
 fun SettingsPreview() {
@@ -975,7 +980,7 @@ fun SettingsPreview() {
                 SectionHeader("Artwork")
                 OnlineLookupItem(enabled = true, onEnabledChange = {})
                 SectionHeader("Effects")
-                AppearanceGroup(dimLevel = 30, onDimChange = {}, blurLevel = 10, onBlurChange = {})
+                AppearanceGroup(dim = rememberEffectSlider(30), onDimChange = {}, blur = rememberEffectSlider(10), onBlurChange = {})
             }
         }
     }
