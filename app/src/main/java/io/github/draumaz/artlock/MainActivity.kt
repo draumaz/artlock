@@ -57,9 +57,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -733,7 +733,6 @@ fun ActionsGroup(
             val shapes = ListItemDefaults.segmentedShapes(index = index, count = actions.size)
             val image = action.image
             if (image != null) {
-                // Show the chosen image behind the row, under a scrim that keeps the text legible.
                 // The shape is held constant so the image's clip always matches the row.
                 Box(modifier = Modifier.clip(shapes.shape)) {
                     val level = if (action.imageShowsEffects) blurLevel else 0
@@ -764,15 +763,6 @@ fun ActionsGroup(
                                 .background(Color.Black.copy(alpha = dimLevel.coerceIn(0, 100) / 100f))
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.75f), Color.Black.copy(alpha = 0.6f))
-                                )
-                            )
-                    )
                     ActionListItem(
                         action = action,
                         shapes = shapes.copy(
@@ -805,6 +795,17 @@ private fun ActionListItem(
     colors: ListItemColors = ListItemDefaults.segmentedColors(),
     overlineColor: Color = MaterialTheme.colorScheme.primary
 ) {
+    // Keep contrast local to the labels so only the dim slider darkens the preview.
+    val shadow = if (action.image != null) {
+        Shadow(color = Color.Black, blurRadius = with(LocalDensity.current) { 2.dp.toPx() })
+    } else null
+
+    @Composable
+    fun ActionLabel(text: String, color: Color = Color.Unspecified) {
+        val style = LocalTextStyle.current
+        Text(text, color = color, style = if (shadow == null) style else style.copy(shadow = shadow))
+    }
+
     SegmentedListItem(
         onClick = action.onClick,
         shapes = shapes,
@@ -812,23 +813,28 @@ private fun ActionListItem(
         contentPadding = OptionPadding,
         leadingContent = { LeadingIcon(action.icon) },
         overlineContent = when {
-            action.step != null -> { { Text(stringResource(R.string.step_label, action.step), color = overlineColor) } }
-            action.optional -> { { Text(stringResource(R.string.optional_label), color = overlineColor) } }
+            action.step != null -> { { ActionLabel(stringResource(R.string.step_label, action.step), color = overlineColor) } }
+            action.optional -> { { ActionLabel(stringResource(R.string.optional_label), color = overlineColor) } }
             else -> null
         },
         supportingContent = {
             val summary = action.doneSummary?.takeIf { action.done } ?: action.summary
-            Text(stringResource(summary))
+            ActionLabel(stringResource(summary))
         },
         trailingContent = {
             if (action.done) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = if (action.image != null) Color.White else successColor())
+                Icon(
+                    Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    modifier = if (action.image != null) Modifier.background(Color.Black, CircleShape) else Modifier,
+                    tint = if (action.image != null) Color.White else successColor()
+                )
             } else {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
             }
         }
     ) {
-        Text(stringResource(action.title))
+        ActionLabel(stringResource(action.title))
     }
 }
 
